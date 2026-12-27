@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>مجسمي يتحرك معاي</title>
+<style>
+:root{--bg:#17324d;--ink:#f4f8ff;--hot:#ffcf3f}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font-family:system-ui,sans-serif}
+canvas{display:block;touch-action:none}
+#bar{position:fixed;bottom:0;inset-inline:0;padding:12px 12px calc(12px + env(safe-area-inset-bottom));background:#0d2136;text-align:center}
+#msg{margin:0 0 8px;font-size:17px}
+button,label{display:inline-block;background:var(--hot);color:#17324d;border:0;border-radius:8px;padding:11px 16px;margin:3px;font:700 15px system-ui}
+video{position:fixed;top:8px;left:8px;width:28vw;transform:scaleX(-1);border:2px solid var(--hot);display:none}
+[hidden]{display:none!important}
+</style>
+<script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"}}</script>
+</head>
+<body>
+<div id="load"><p id="loadmsg">جاري تحميل البرنامج...</p><progress id="prog" max="100"></progress></div>
+<style>#load{position:fixed;inset:0;z-index:9;background:var(--bg);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center;font-size:18px}progress{width:70%;accent-color:var(--hot)}</style>
+<script>
+const slow=setTimeout(()=>{document.getElementById('loadmsg').textContent='التحميل اتأخر. اتأكد من النت وحدّث الصفحة.'},60000);
+</script>
+<video id="cam" playsinline muted></video>
+<div id="bar">
+  <p id="msg">ارفع مجسمك (GLB) وهو واقف على شكل T</p>
+  <label id="pick">ارفع المجسم<input id="file" type="file" accept=".glb" hidden></label>
+  <button id="turn" hidden>لف المجسم</button>
+  <button id="undo" hidden>تراجع</button>
+  <button id="go" hidden>ركّب العظام وشغّل الكاميرا</button>
+</div>
+<script type="module">
+import * as THREE from 'three';
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js';
+import {DRACOLoader} from 'three/addons/loaders/DRACOLoader.js';
+import {MeshoptDecoder} from 'three/addons/libs/meshopt_decoder.module.js';
+
+const $=id=>document.getElementById(id), say=t=>$('msg').textContent=t;
+
+// حمّل مكتبة التتبع والموديل قبل ما تبدا
+async function download(){
+  const res=await fetch('https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task');
+  if(!res.ok)throw new Error(res.status);
+  const total=+res.headers.get('content-length')||5800000, reader=res.body.getReader(), parts=[];
+  let got=0;
+  for(;;){
+    const {done,value}=await reader.read(); if(done)break;
+    parts.push(value); got+=value.length; $('prog').value=Math.min(99,got/total*100);
+  }
+  return new Uint8Array(await new Blob(parts).arrayBuffer());
+}
+const modelBytes=download();
+Promise.all([modelBytes,import('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs')])
+  .then(()=>{clearTimeout(slow);$('load').hidden=true;})
+  .catch(e=>{clearTimeout(slow);$('loadmsg').textContent='التحميل فشل: '+e.message+'. حدّث الصفحة.';});
+const V=()=>new THREE.Vector3();
+const renderer=new THREE.WebGLRenderer({antialias:true,alpha:true});
+document.body.prepend(renderer.domElement);
+const scene=new THREE.Scene(), cam=new THREE.OrthographicCamera();
+scene.add(new THREE.HemisphereLight(0xffffff,0x445566,3));
+const marks=new THREE.Group(); scene.add(marks);
+let model, size, bones, parts, placed=[];
+let zoom=1; const pan={x:0,y:0}, fingers=new Map(); let moved=0;
+
+// «يمين/شمال» حسب ما تشوفه في الشاشة
+const names=['قمة الراس','الرقبة','نص الحوض',
+ 'الكتف (شمال الشاشة)','الكوع (شمال الشاشة)','المعصم (شمال الشاشة)',
+ 'الكتف (يمين الشاشة)','الكوع (يمين الشاشة)','المعصم (يمين الشاشة)',
+ 'الركبة (شمال الشاشة)','الكاحل (شمال الشاشة)',
+ 'الركبة (يمين الشاشة)','الكاحل (يمين الشاشة)'];
+
+function frame(){
+  const w=innerWidth,h=innerHeight; renderer.setSize(w,h);
+  if(!size)return;
+  const half=Math.max(size.y*.75,size.x*.6*h/w)/zoom;
+  marks.children.forEach(d=>d.scale.setScalar(1/zoom));
+  Object.assign(cam,{left:-half*w/h,right:half*w/h,top:half,bottom:-half,near:.01,far:size.length()*20});
+  cam.position.set(pan.x,size.y*.35+pan.y,size.length()*5); cam.updateProjectionMatrix();
+}
+addEventListener('resize',frame); frame();
+
+function ask(){
+  const n=placed.length;
+  say(n<names.length?`المس: ${names[n]} (${n+1}/${names.length})`:'تمام، كل المفاصل اتحددت');
+  $('go').hidden=n<names.length; $('undo').hidden=!n;
+}
+
+$('file').onchange=async e=>{
+  const f=e.target.files[0]; if(!f)return;
+  say('جاري التحميل...');
+  try{
+    const g=await new GLTFLoader().setMeshoptDecoder(MeshoptDecoder).setDRACOLoader(new DRACOLoader().setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/')).parseAsync(await f.arrayBuffer(),'');
+    model=g.scene; scene.add(model); fit();
+    $('pick').hidden=true; $('turn').hidden=false; ask();
+  }catch(err){say('الملف ما اتفتح: '+err.message);}
+};
+function fit(){
+  model.position.set(0,0,0); model.updateMatrixWorld(true);
+  const b=new THREE.Box3().setFromObject(model), c=b.getCenter(V());
+  size=b.getSize(V()); model.position.set(-c.x,-c.y+size.y*.35,-c.z);
+  model.updateMatrixWorld(true); frame();
+}
+function reset(){placed=[];marks.clear();ask();}
+$('turn').onclick=()=>{model.rotation.y+=Math.PI/2;fit();reset();};
+$('undo').onclick=()=>{placed.pop();marks.remove(marks.children.at(-1));ask();};
+
+// إصبعين للتقريب، إصبع للسحب، لمسة لتحديد المفصل
+function zoomAt(f,x,y){
+  const z=Math.min(12,Math.max(1,zoom*f)), k=(cam.top-cam.bottom)/innerHeight*(1-zoom/z);
+  pan.x+=(x-innerWidth/2)*k; pan.y+=(innerHeight/2-y)*k; zoom=z;
+  if(z===1)pan.x=pan.y=0;
+  frame();
+}
+const el=renderer.domElement;
+el.onpointerdown=e=>{
+  if(!fingers.size)moved=0; else moved=99;
+  el.setPointerCapture(e.pointerId); fingers.set(e.pointerId,{x:e.clientX,y:e.clientY});
+};
+el.onpointermove=e=>{
+  const old=fingers.get(e.pointerId); if(!old||!size)return;
+  const now={x:e.clientX,y:e.clientY}, dx=now.x-old.x, dy=now.y-old.y;
+  const other=[...fingers].find(([id])=>id!==e.pointerId)?.[1];
+  fingers.set(e.pointerId,now); moved+=Math.hypot(dx,dy);
+  if(other){
+    const a=Math.hypot(old.x-other.x,old.y-other.y), b=Math.hypot(now.x-other.x,now.y-other.y);
+    if(a)zoomAt(b/a,(now.x+other.x)/2,(now.y+other.y)/2);
+  }else if(zoom>1&&moved>10){
+    const u=(cam.top-cam.bottom)/innerHeight; pan.x-=dx*u; pan.y+=dy*u; frame();
+  }
+};
+el.onpointercancel=e=>fingers.delete(e.pointerId);
+el.onpointerup=e=>{
+  fingers.delete(e.pointerId);
+  if(fingers.size||moved>10)return;
+  if(!model||bones||placed.length>=names.length)return;
+  const ray=new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(e.clientX/innerWidth*2-1,1-e.clientY/innerHeight*2),cam);
+  const mats=[];
+  model.traverse(o=>{if(o.isMesh)[].concat(o.material).forEach(m=>{mats.push([m,m.side]);m.side=THREE.DoubleSide;});});
+  const hits=ray.intersectObject(model,true);
+  mats.reverse().forEach(([m,s])=>m.side=s);
+  const p=hits.length?hits[0].point.clone().add(hits.at(-1).point).multiplyScalar(.5):ray.ray.origin.clone().setZ(0);
+  placed.push(p);
+  const dot=new THREE.Mesh(new THREE.SphereGeometry(size.y*.012),new THREE.MeshBasicMaterial({color:0xffcf3f,depthTest:false}));
+  dot.position.copy(p); dot.renderOrder=9; dot.scale.setScalar(1/zoom); marks.add(dot); ask();
+};
+
+function rig(){
+  const [top,neck,hip,ls,le,lw,rs,re,rw,lk,la,rk,ra]=placed;
+  const spine=hip.clone().lerp(neck,.45);
+  const lh=hip.clone().setX((hip.x+lk.x)/2), rh=hip.clone().setX((hip.x+rk.x)/2);
+  // [الاسم، البداية، النهاية، الأب]
+  const def=[['hips',hip,spine],['chest',spine,neck,'hips'],['head',neck,top,'chest'],
+   ['la',ls,le,'chest'],['lf',le,lw,'la'],['ra',rs,re,'chest'],['rf',re,rw,'ra'],
+   ['lt',lh,lk,'hips'],['ls',lk,la,'lt'],['rt',rh,rk,'hips'],['rs',rk,ra,'rt']];
+  bones={}; const list=[], start={};
+  for(const [n,a,b,p] of def){
+    const bone=new THREE.Bone(); bone.position.copy(a); if(p)bone.position.sub(start[p]);
+    start[n]=a; if(p)bones[p].bone.add(bone);
+    bones[n]={bone,parent:p,dir:b.clone().sub(a).normalize(),line:new THREE.Line3(a,b),i:list.push(bone)-1};
+  }
+  const meshes=[]; model.traverse(o=>{if(o.isMesh)meshes.push(o);});
+  scene.add(list[0]); scene.updateMatrixWorld(true);
+  const skeleton=new THREE.Skeleton(list), segs=Object.values(bones), v=V(), q=V();
+  parts=new THREE.Group();
+  for(const m of meshes){
+    const geo=m.geometry.clone(), src=geo.attributes.position, n=src.count;
+    const pos=new Float32Array(n*3);
+    for(let i=0;i<n;i++)pos.set([src.getX(i),src.getY(i),src.getZ(i)],i*3);
+    geo.setAttribute('position',new THREE.BufferAttribute(pos,3));
+    geo.morphAttributes={}; geo.applyMatrix4(m.matrixWorld);
+    const ids=new Uint16Array(n*4), ws=new Float32Array(n*4);
+    for(let i=0;i<n;i++){
+      v.fromBufferAttribute(geo.attributes.position,i);
+      const d=segs.map(s=>[s.line.closestPointToPoint(v,true,q).distanceTo(v)+1e-5,s.i]).sort((a,b)=>a[0]-b[0]);
+      const a=d[0][0]**-6, b=d[1][0]**-6;
+      ids.set([d[0][1],d[1][1]],i*4); ws.set([a/(a+b),b/(a+b)],i*4);
+    }
+    geo.setAttribute('skinIndex',new THREE.BufferAttribute(ids,4));
+    geo.setAttribute('skinWeight',new THREE.BufferAttribute(ws,4));
+    const s=new THREE.SkinnedMesh(geo,m.material); s.frustumCulled=false;
+    parts.add(s); s.updateMatrixWorld(); s.bind(skeleton);
+  }
+  scene.add(parts); scene.remove(model); marks.clear();
+}
+
+$('go').onclick=async()=>{
+  $('go').hidden=$('undo').hidden=$('turn').hidden=true;
+  zoom=1; pan.x=pan.y=0; frame(); if(!bones)rig();
+  try{
+    say('جاري تشغيل الكاميرا...');
+    const video=$('cam');
+    video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user'}});
+    await video.play(); video.style.display='block';
+    const url='https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const {PoseLandmarker,FilesetResolver}=await import(url+'/vision_bundle.mjs');
+    const pose=await PoseLandmarker.createFromOptions(await FilesetResolver.forVisionTasks(url+'/wasm'),{
+      baseOptions:{modelAssetBuffer:await modelBytes},
+      runningMode:'VIDEO'});
+    say('ارجع لورا لحد ما جسمك كلو يظهر');
+    let last=-1;
+    (function loop(){
+      if(video.currentTime!==last){
+        last=video.currentTime;
+        const r=pose.detectForVideo(video,performance.now());
+        if(r.worldLandmarks[0])move(r.worldLandmarks[0]);
+      }
+      requestAnimationFrame(loop);
+    })();
+  }catch(err){
+    say('مشكلة في الكاميرا: '+err.message);
+    $('go').hidden=false;
+  }
+};
+
+function move(lm){
+  const seen=i=>lm[i].visibility>.5;
+  if(![11,12].every(seen))return say('ارجع لورا، ما شايف كتفينك');
+  say('تمام، اتحرك!');
+  const P=i=>new THREE.Vector3(-lm[i].x,-lm[i].y,-lm[i].z); // زي المراية
+  const mid=(a,b)=>P(a).add(P(b)).multiplyScalar(.5);
+  const sh=mid(11,12), hp=seen(23)&&seen(24)?mid(23,24):sh.clone().setY(sh.y-.5);
+  const up=sh.clone().sub(hp).normalize();
+  const right=P(12).sub(P(11)).projectOnPlane(up).normalize();
+  const torso=new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(right,up,right.clone().cross(up)));
+  const world={hips:torso,chest:torso};
+  const aim={head:[sh,mid(7,8),[7,8]],la:[P(11),P(13),[13]],lf:[P(13),P(15),[15]],
+    ra:[P(12),P(14),[14]],rf:[P(14),P(16),[16]],lt:[P(23),P(25),[25]],ls:[P(25),P(27),[27]],
+    rt:[P(24),P(26),[26]],rs:[P(26),P(28),[28]]};
+  for(const [n,b] of Object.entries(bones)){
+    if(aim[n]){
+      const [a,c,need]=aim[n];
+      world[n]=need.every(seen)?new THREE.Quaternion().setFromUnitVectors(b.dir,c.clone().sub(a).normalize()):world[b.parent].clone();
+    }
+    const local=b.parent?world[b.parent].clone().invert().multiply(world[n]):world[n];
+    b.bone.quaternion.slerp(local,.45);
+  }
+}
+renderer.setAnimationLoop(()=>renderer.render(scene,cam));
+</script>
+</body>
+</html>
